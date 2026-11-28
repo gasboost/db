@@ -1,10 +1,9 @@
 import { WriteCommand } from "../commands/WriteCommand";
-import { SheetRecords } from "../core/SheetRecords";
 
 export class SheetCache {
   private storage: WriteCommand[] = [];
   private index = 0;
-  protected exsist: SheetRecords | null = null;
+  protected exsist: Record<string, any>[] | null = null;
 
   add(strategy: WriteCommand) {
     this.storage.push(strategy);
@@ -30,11 +29,11 @@ export class SheetCache {
     return this.exsist !== null;
   }
 
-  public setExsist(exsist: SheetRecords) {
+  public setExsist(exsist: Record<string, any>[]) {
     this.exsist = exsist;
   }
 
   public getExsist(): Record<string, any>[] {
-    return this.exsist?.getValues() || [];
+    return this.exsist ?? [];
   }
 }

@@ -112,14 +112,17 @@ export class CreateCommand<Z extends z.ZodObject<any>> extends WriteCommand {
     }
   }
 
-  execute(
-    exsist: SheetRecords,
-    options?: {
-      skipGatewayTable?: boolean;
-    },
-  ): void {
-    const batches = this.buildInsertBatches(exsist, options);
+  execute(existing: SheetRecords): void {
+    this.prepareInsert(existing)();
+  }
 
+  // SheetDB holds the affected table locks from the read through the insert.
+  prepareInsert(existing: SheetRecords): () => void {
+    const batches = this.buildInsertBatches(existing);
+    return () => this.insertBatches(batches);
+  }
+
+  private insertBatches(batches: InsertBatch[]): void {
     for (const batch of batches) {
       this.authorization.ensureInsert(batch.table, batch.records);
     }
@@ -145,19 +148,13 @@ export class CreateCommand<Z extends z.ZodObject<any>> extends WriteCommand {
     }
   }
 
-  private buildInsertBatches(
-    exsist: SheetRecords,
-    options?: {
-      skipGatewayTable?: boolean;
-    },
-  ): InsertBatch[] {
+  private buildInsertBatches(existing: SheetRecords): InsertBatch[] {
     const batches: InsertBatch[] = [];
+    const recordsByTable = new Map([
+      [`${this.table.dbId}:${this.table.name}`, existing],
+    ]);
 
-    if (!options?.skipGatewayTable) {
-      this.gateway.table(this.table.name, this.table.dbId);
-    }
-
-    this.validateRecords(this.table, this.diff, exsist);
+    this.validateRecords(this.table, this.diff, existing);
 
     batches.push({
       table: this.table,
@@ -185,18 +182,20 @@ export class CreateCommand<Z extends z.ZodObject<any>> extends WriteCommand {
       for (const child of orderedChildren) {
         const childTable = child.table;
 
-        this.gateway.table(childTable.name, childTable.dbId);
-
-        const childRecords = this.gateway.read();
-
-        const childExsist = new SheetRecords(
-          childRecords,
-          childTable.primaryKey as string,
-        );
+        const tableKey = `${childTable.dbId}:${childTable.name}`;
+        let childRecords = recordsByTable.get(tableKey);
+        if (!childRecords) {
+          this.gateway.table(childTable.name, childTable.dbId);
+          childRecords = new SheetRecords(
+            this.gateway.read(),
+            childTable.primaryKey as string,
+          );
+          recordsByTable.set(tableKey, childRecords);
+        }
 
         const childParams = this.prepareChildParams(childTable, child.params);
 
-        this.validateRecords(childTable, childParams, childExsist);
+        this.validateRecords(childTable, childParams, childRecords);
 
         batches.push({
           table: childTable,
@@ -365,12 +364,24 @@ export class CreateCommand<Z extends z.ZodObject<any>> extends WriteCommand {
   private validateRecords(
     table: SheetTable<any, any>,
     records: Record<string, any>[],
-    exsist: SheetRecords,
+    existing: SheetRecords,
   ): void {
-    const uniqueValues = exsist.uniqueValues(table.getUniqueColumns());
+    const primaryKey = table.primaryKey as string;
+    // Sheets stores null and undefined as blank cells.
+    const primaryKeys = new Set(
+      existing.getValues().map((record) => record[primaryKey] ?? ""),
+    );
+    const uniqueValues = existing.uniqueValues(table.getUniqueColumns());
 
     records.forEach((record) => {
       table.validate(record);
+
+      const key = record[primaryKey] ?? "";
+      if (primaryKeys.has(key)) {
+        throw new Error(
+          `Primary key constraint violation: ${table.name}.${primaryKey}=${String(key)}`,
+        );
+      }
 
       uniqueValues.forEach((uniqueMap, columnName) => {
         const value = record[columnName];
@@ -391,10 +402,11 @@ export class CreateCommand<Z extends z.ZodObject<any>> extends WriteCommand {
           }
         }
 
-        uniqueMap.set(record[table.primaryKey as string], value);
+        uniqueMap.set(record[primaryKey], value);
       });
 
-      exsist.replace(record);
+      primaryKeys.add(key);
+      existing.replace(record);
     });
   }
 

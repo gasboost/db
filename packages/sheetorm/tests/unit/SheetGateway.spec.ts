@@ -1,5 +1,10 @@
+import { InMemoryCacheService } from "@gasboost/fake-core";
+import { NodeLockService, NodeUtilities } from "@gasboost/fake-node";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
+import { SheetDB } from "../../src/core/SheetDB";
 import { SheetRecords } from "../../src/core/SheetRecords";
+import { SheetTable } from "../../src/core/SheetTable";
 import { SheetGateway } from "../../src/gateway/SheetGateway";
 
 type SheetState = {
@@ -416,6 +421,159 @@ function createSheetsService(initial: Record<string, SpreadsheetState>) {
     },
   };
 }
+
+describe("SheetDB primary keys with SheetGateway", () => {
+  function setup() {
+    const users = new SheetTable({
+      dbId: "db",
+      name: "users",
+      primaryKey: "id",
+      schema: z.object({ id: z.string(), name: z.string() }),
+    });
+    const orders = new SheetTable({
+      dbId: "db",
+      name: "orders",
+      primaryKey: "id",
+      schema: z.object({ id: z.string(), userId: z.string() }),
+    }).reference("userId", users, "id", "cascade");
+    orders.reference("userId", orders, "id", "cascade");
+
+    const fixture = createSheetsService({
+      db: {
+        sheets: [
+          {
+            sheetId: 1,
+            title: "users",
+            values: [["id", "name"], ["u1", "Alice"]],
+          },
+          {
+            sheetId: 2,
+            title: "orders",
+            values: [["id", "userId"], ["o1", "u1"]],
+          },
+        ],
+      },
+    });
+    const [userSheet, orderSheet] = fixture.spreadsheets.get("db")!.sheets;
+    const cacheService = new InMemoryCacheService();
+    const cache = cacheService.getScriptCache();
+    vi.spyOn(cacheService, "getScriptCache").mockReturnValue(cache);
+    const db = new SheetDB({
+      tables: [users, orders] as const,
+      gateway: new SheetGateway(fixture.service as any),
+      cacheService,
+      utilities: new NodeUtilities(),
+      lockService: new NodeLockService({
+        scriptId: "primary-keys",
+        userId: "user-1",
+      }),
+    });
+    return { db, userSheet, orderSheet, mocks: fixture.mocks, cache };
+  }
+
+  it.each(["u1", "u2", ""])(
+    "rejects a duplicate key (%j) before appending any rows",
+    (id) => {
+      const { db, userSheet, mocks } = setup();
+      expect(() =>
+        db.table("users").create([
+          { id, name: "First" },
+          { id, name: "Second" },
+        ]),
+      ).toThrow(`Primary key constraint violation: users.id=${id}`);
+      expect(mocks.append).not.toHaveBeenCalled();
+      expect(userSheet.values.slice(1)).toEqual([["u1", "Alice"]]);
+    },
+  );
+
+  it.each([
+    { id: "o1" },
+    { id: "o2", relations: { orders: [{ id: "o2" }] } },
+  ])(
+    "rejects nested duplicate keys before appending parent or child rows",
+    (order) => {
+      const { db, userSheet, orderSheet, mocks } = setup();
+      expect(() =>
+        db.table("users").create([
+          { id: "u2", name: "Bob", relations: { orders: [order] } },
+        ]),
+      ).toThrow(`Primary key constraint violation: orders.id=${order.id}`);
+      expect(mocks.append).not.toHaveBeenCalled();
+      expect(userSheet.values.slice(1)).toEqual([["u1", "Alice"]]);
+      expect(orderSheet.values.slice(1)).toEqual([["o1", "u1"]]);
+    },
+  );
+
+  it("holds the parent and child locks through reads and appends of distinct keys", () => {
+    const { db, userSheet, orderSheet, mocks, cache } = setup();
+    const expectLocks = () => {
+      expect(cache.get("db:users")).toBeTruthy();
+      expect(cache.get("db:orders")).toBeTruthy();
+    };
+    const read = mocks.batchGet.getMockImplementation()!;
+    const append = mocks.append.getMockImplementation()!;
+    mocks.batchGet.mockImplementation((...args) => {
+      expectLocks();
+      return read(...args);
+    });
+    mocks.append.mockImplementation((...args) => {
+      expectLocks();
+      return append(...args);
+    });
+    db.table("users").create([
+      { id: "u2", name: "Bob", relations: { orders: [{ id: "o2" }] } },
+      { id: "u3", name: "Carol" },
+    ]);
+    expect(userSheet.values.slice(1)).toEqual([
+      ["u1", "Alice"],
+      ["u2", "Bob"],
+      ["u3", "Carol"],
+    ]);
+    expect(orderSheet.values.slice(1)).toEqual([
+      ["o1", "u1"],
+      ["o2", "u2"],
+    ]);
+    expect(cache.get("db:users")).toBeNull();
+    expect(cache.get("db:orders")).toBeNull();
+  });
+
+  it("rejects duplicate upsert inserts before updating existing rows", () => {
+    const { db, userSheet, mocks } = setup();
+    expect(() =>
+      db.table("users").upsert([
+        { id: "u1", name: "Updated" },
+        { id: "u2", name: "Bob" },
+        { id: "u2", name: "Duplicate" },
+      ]),
+    ).toThrow("Primary key constraint violation: users.id=u2");
+    expect(mocks.append).not.toHaveBeenCalled();
+    expect(mocks.valuesBatchUpdate).not.toHaveBeenCalled();
+    expect(userSheet.values.slice(1)).toEqual([["u1", "Alice"]]);
+  });
+
+  it("updates and upserts an existing key in place", () => {
+    const { db, userSheet, mocks } = setup();
+    db.table("users").update([{ id: "u1", name: "Updated" }]);
+    db.table("users").upsert([{ id: "u1", name: "Upserted" }]);
+    expect(mocks.append).not.toHaveBeenCalled();
+    expect(userSheet.values.slice(1)).toEqual([["u1", "Upserted"]]);
+  });
+
+  it("rolls back when queued inserts collide without dropping pre-existing rows", () => {
+    const { db, userSheet } = setup();
+    userSheet.values.push(["u1", "Legacy duplicate"]);
+    expect(() =>
+      db.transaction(() => {
+        db.table("users").create([{ id: "u2", name: "Bob" }]);
+        db.table("users").create([{ id: "u2", name: "Duplicate" }]);
+      }),
+    ).toThrow("Primary key constraint violation: users.id=u2");
+    expect(userSheet.values.slice(1)).toEqual([
+      ["u1", "Alice"],
+      ["u1", "Legacy duplicate"],
+    ]);
+  });
+});
 
 describe("SheetGateway", () => {
   let fixture: ReturnType<typeof createSheetsService>;

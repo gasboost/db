@@ -1,8 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { z } from "zod";
 import { WriteCommand } from "../../src/commands/WriteCommand";
-import { SheetRecords } from "../../src/core/SheetRecords";
-import { SheetTable } from "../../src/core/SheetTable";
 import { SheetCache } from "../../src/storage/SheetCache";
 
 describe("SheetCache", () => {
@@ -32,21 +29,11 @@ describe("SheetCache", () => {
   });
 
   it("setExsist/getExsist が値を保持する", () => {
-    const schema = z.object({ id: z.number().meta({ primary: true }) });
-    const table = new SheetTable({
-      dbId: "db",
-      name: "users",
-      schema,
-      primaryKey: "id",
-    });
-    const records = new SheetRecords(
-      [{ id: 1 }, { id: 2 }],
-      table.primaryKey as string,
-    );
+    const records = [{ id: 1 }, { id: 1 }];
     const cache = new SheetCache();
 
     cache.setExsist(records);
-    expect(cache.getExsist()).toEqual([{ id: 1 }, { id: 2 }]);
+    expect(cache.getExsist()).toEqual(records);
   });
 
   it("getExsist は未設定時に空配列を返す", () => {

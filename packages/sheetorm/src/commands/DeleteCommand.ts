@@ -104,9 +104,7 @@ export class DeleteCommand extends WriteCommand {
         locatedRecords.set(tableKey, located);
 
         if (this.transactionEnabled && !sheetTable.cache.hasExsist()) {
-          sheetTable.cache.setExsist(
-            new SheetRecords(records, sheetTable.primaryKey as string),
-          );
+          sheetTable.cache.setExsist(records);
         }
       }
 

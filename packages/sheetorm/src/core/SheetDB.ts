@@ -420,12 +420,7 @@ export class SheetDB<
     let updatedRecords: CurrentRecord<T, N>[] = [];
 
     if (updateCommand) {
-      const previewRecords = new SheetRecords(
-        currentRecords,
-        this._table.primaryKey as string,
-      );
-
-      updatedRecords = updateCommand.preview(previewRecords) as CurrentRecord<
+      updatedRecords = updateCommand.preview(exsist) as CurrentRecord<
         T,
         N
       >[];
@@ -482,6 +477,8 @@ export class SheetDB<
       return resultRecords;
     }
 
+    const insert = createCommand?.prepareInsert(exsist);
+
     if (updateCommand) {
       const executionRecords = new SheetRecords(
         currentRecords,
@@ -496,15 +493,8 @@ export class SheetDB<
       });
     }
 
-    if (createCommand) {
-      this.gateway.table(this._table.name, this._table.dbId);
-
-      const createExistingRecords = new SheetRecords(
-        this.gateway.read(),
-        this._table.primaryKey as string,
-      );
-
-      createCommand.execute(createExistingRecords);
+    if (createCommand && insert) {
+      insert();
       this.collectChanges(createCommand);
 
       const executedRecords = createCommand.getDiff() as CurrentRecord<T, N>[];
@@ -746,12 +736,7 @@ export class SheetDB<
         // Independent backups also cover nested inserts and cascade effects.
         for (const table of tables) {
           this.gateway.table(table.name, table.dbId);
-          table.cache.setExsist(
-            new SheetRecords(
-              snapshot(this.gateway.read()),
-              table.primaryKey as string,
-            ),
-          );
+          table.cache.setExsist(snapshot(this.gateway.read()));
         }
         const result = fn();
         for (const table of this.tables) this.commit(table);
@@ -771,12 +756,7 @@ export class SheetDB<
       this.gateway.table(table.name, table.dbId);
       const cache = table.cache;
       if (!cache.hasExsist())
-        cache.setExsist(
-          new SheetRecords(
-            snapshot(this.gateway.read()),
-            table.primaryKey as string,
-          ),
-        );
+        cache.setExsist(snapshot(this.gateway.read()));
       while (cache.hasNext()) {
         // Other commands may insert/delete records in this table indirectly.
         this.gateway.table(table.name, table.dbId);

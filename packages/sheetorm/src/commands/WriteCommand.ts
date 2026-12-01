@@ -3,6 +3,8 @@ import { SheetRecords } from "../core/SheetRecords";
 import { SheetTable } from "../core/SheetTable";
 import { AccessableDataStore } from "../gateway/AccessableDataStore";
 
+export type BeforeTableWrite = (table: SheetTable<any, any>) => void;
+
 export interface WriteAuthorization {
   ensureInsert(
     table: SheetTable<any, any>,
@@ -64,7 +66,10 @@ export abstract class WriteCommand {
     this.Cache = CacheService.getScriptCache();
   }
 
-  abstract execute(exsist: SheetRecords): void;
+  abstract execute(
+    exsist: SheetRecords,
+    beforeTableWrite?: BeforeTableWrite,
+  ): void;
 }
 
 export type RecordWithRelations<R> = R & {

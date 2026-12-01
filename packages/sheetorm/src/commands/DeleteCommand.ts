@@ -2,7 +2,7 @@ import { Relationable } from "../core/Relationable";
 import { SheetRecords } from "../core/SheetRecords";
 import { SheetTable } from "../core/SheetTable";
 import { AccessableDataStore } from "../gateway/AccessableDataStore";
-import type { WriteAuthorization } from "./WriteCommand";
+import type { BeforeTableWrite, WriteAuthorization } from "./WriteCommand";
 import { WriteCommand } from "./WriteCommand";
 
 export class DeleteCommand extends WriteCommand {
@@ -19,7 +19,7 @@ export class DeleteCommand extends WriteCommand {
     super(gateway, table, CacheService, Utilities, LockService, authorization);
   }
 
-  execute(_exsist: SheetRecords): void {
+  execute(_exsist: SheetRecords, beforeTableWrite?: BeforeTableWrite): void {
     const affectedTables = new Map<string, Relationable<any>>();
 
     const collectTables = (
@@ -269,6 +269,7 @@ export class DeleteCommand extends WriteCommand {
           if (survivingUpdates.length > 0) {
             this.gateway.table(table.name, table.dbId);
 
+            beforeTableWrite?.(sheetTable);
             this.gateway.update(
               survivingUpdates,
               located,
@@ -287,6 +288,7 @@ export class DeleteCommand extends WriteCommand {
         if (deleted.size > 0) {
           this.gateway.table(table.name, table.dbId);
 
+          beforeTableWrite?.(sheetTable);
           this.gateway.delete(
             Array.from(deleted),
             located,

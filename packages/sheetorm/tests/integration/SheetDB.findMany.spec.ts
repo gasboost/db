@@ -220,3 +220,82 @@ describe("SheetDB.findMany", () => {
     });
   });
 });
+
+describe("SheetDB.preload", () => {
+  it("batches same-spreadsheet tables and reuses raw rows across finds, JOINs and principal changes", () => {
+    const { db, batchGet } = createContext();
+    const selected = db.table("stores");
+    const names = ["orders", "products", "stores", "empty", "stores"] as const;
+    db.preload(names);
+
+    expect(batchGet).toHaveBeenCalledExactlyOnceWith("db", {
+      ranges: ["'orders'!A:ZZZ", "'products'!A:ZZZ", "'stores'!A:ZZZ", "'empty'!A:ZZZ"],
+      valueRenderOption: "UNFORMATTED_VALUE",
+    });
+    const stores = selected.find();
+    expect(stores).toEqual([{ id: 1, ownerId: "u1" }]);
+    stores[0].ownerId = "u2";
+    stores.pop();
+
+    const query = db.query("products").join("storeId", "stores", "id");
+    const joined = db.find(query);
+    expect(joined).toEqual([
+      { id: 10, storeId: 1, relations: { stores: [{ id: 1, ownerId: "u1" }] } },
+    ]);
+    joined[0].relations.stores[0].id = 999;
+    expect(db.findMany(["orders", "stores", "empty"])).toEqual({
+      orders: [{ id: 100, productId: 10 }],
+      stores: [{ id: 1, ownerId: "u1" }],
+      empty: [],
+    });
+
+    db.setPrincipal({ userId: "u2" });
+    expect(db.find(query)).toEqual([
+      { id: 20, storeId: 2, relations: { stores: [{ id: 2, ownerId: "u2" }] } },
+    ]);
+    expect(batchGet).toHaveBeenCalledTimes(1);
+  });
+
+  it("groups spreadsheets and refreshes only the requested tables", () => {
+    const { db, batchGet, values } = createContext("catalog");
+    const selected = db.table("stores");
+
+    db.preload([]);
+    // @ts-expect-error unregistered table
+    expect(() => db.preload(["stores", "unknown"])).toThrow("Table 'unknown' not found.");
+    expect(batchGet).not.toHaveBeenCalled();
+
+    db.preload(["stores", "products", "empty"]);
+    expect(batchGet.mock.calls.map(([id, { ranges }]) => [id, ranges])).toEqual([
+      ["db", ["'stores'!A:ZZZ", "'empty'!A:ZZZ"]],
+      ["catalog", ["'products'!A:ZZZ"]],
+    ]);
+    batchGet.mockClear();
+
+    values.set("orders", [["id", "productId"], [300, 10]]);
+    expect(db.find(db.query("orders"))).toEqual([{ id: 300, productId: 10 }]);
+    values.set("orders", [["id", "productId"], [400, 10]]);
+    expect(db.findMany(["orders"])).toEqual({ orders: [{ id: 400, productId: 10 }] });
+    expect(batchGet.mock.calls.map(([id, { ranges }]) => [id, ranges])).toEqual([
+      ["db", ["'orders'!A:ZZZ"]],
+      ["db", ["'orders'!A:ZZZ"]],
+    ]);
+
+    db.preload(["orders"]);
+    values.set("stores", [["id", "ownerId"], [1, "u1"], [3, "u1"]]);
+    values.set("products", [["id", "storeId"], [30, 3]]);
+    values.set("orders", [["id", "productId"], [500, 30]]);
+    db.preload(["stores"]);
+    batchGet.mockClear();
+    expect(db.findMany(["stores", "products", "orders"])).toEqual({
+      stores: [{ id: 1, ownerId: "u1" }, { id: 3, ownerId: "u1" }],
+      products: [{ id: 10, storeId: 1 }],
+      orders: [{ id: 400, productId: 10 }],
+    });
+    db.clearPreload();
+    expect(batchGet).not.toHaveBeenCalled();
+    expect(selected.find()).toHaveLength(2);
+    expect(db.findMany(["orders"])).toEqual({ orders: [{ id: 500, productId: 30 }] });
+    expect(batchGet).toHaveBeenCalledTimes(3);
+  });
+});

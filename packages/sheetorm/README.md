@@ -662,6 +662,41 @@ google.script.run
   .fullSync();
 ```
 
+## 読み取りの事前取得
+
+`preload(tableNames): void` は、登録済みテーブルの名前を readonly 配列で受け取り、
+スプレッドシートごとに 1 回の `Values.batchGet` で生レコードを取得します。
+同じ `SheetDB` インスタンスの `find()`、`find(query)`、`findMany()` では、
+JOIN や RLS の依存テーブルも含め、事前取得済みのデータを再利用します。
+各読み取りでは現在の Principal で RLS を評価します。
+
+```ts
+db.preload(["stores", "products"]);
+try {
+  const stores = db.table("stores").find();
+  const products = db.find(db.query("products"));
+  const joined = db.find(db.query("products").join("storeId", "stores", "id"));
+  // stores / products / joined を使って RPC の応答を組み立てる
+} finally {
+  db.clearPreload();
+}
+```
+
+再度 `preload()` を呼ぶと、指定したテーブルだけを取得し直します。
+重複する名前は一度だけ取得し、空配列は何もせず、未登録の名前があれば取得前にエラーになります。
+事前取得していないテーブルは読み取りごとに取得します。
+`clearPreload(): void` は外部サービスにアクセスせず、保持したデータをすべて解放します。
+どちらの API も選択中のテーブルを変更しません。
+
+書き込みでは、変更を試みたテーブルの事前取得データを無効化します。
+ネストした作成、カスケード、seed、migrate、rollback による変更も対象で、
+書き込みが途中で失敗した場合も、影響を受けた可能性があるテーブルのデータを破棄します。
+無効化したテーブルを再利用するには、もう一度 `preload()` を呼びます。
+トランザクション中の読み取りや、書き込みの制約・RLS の評価では、ストレージから取得したデータを使います。
+
+保持期間は呼び出し側が管理します。別インスタンスやシートの直接編集による変更を自動では反映しないため、
+RPC 単位で使う場合は開始時に `preload()` を呼び、`finally` で `clearPreload()` してください。
+
 ---
 
 # Update

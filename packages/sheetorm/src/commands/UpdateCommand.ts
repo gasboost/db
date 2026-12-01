@@ -2,7 +2,7 @@ import { z } from "zod";
 import { SheetRecords } from "../core/SheetRecords";
 import { SheetTable } from "../core/SheetTable";
 import { AccessableDataStore } from "../gateway/AccessableDataStore";
-import type { WriteAuthorization } from "./WriteCommand";
+import type { BeforeTableWrite, WriteAuthorization } from "./WriteCommand";
 import { WriteCommand } from "./WriteCommand";
 
 export class UpdateCommand<Z extends z.ZodObject<any>> extends WriteCommand {
@@ -89,7 +89,10 @@ export class UpdateCommand<Z extends z.ZodObject<any>> extends WriteCommand {
     return updatedRecords;
   }
 
-  public execute(exsist: SheetRecords): z.output<Z>[] {
+  public execute(
+    exsist: SheetRecords,
+    beforeTableWrite?: BeforeTableWrite,
+  ): z.output<Z>[] {
     this.gateway.table(this.table.name, this.table.dbId);
 
     const release = this.table.holdLock(
@@ -115,6 +118,7 @@ export class UpdateCommand<Z extends z.ZodObject<any>> extends WriteCommand {
         updatedRecords,
       );
 
+      if (updatedRecords.length > 0) beforeTableWrite?.(this.table);
       this.gateway.update(
         updatedRecords,
         exsist,

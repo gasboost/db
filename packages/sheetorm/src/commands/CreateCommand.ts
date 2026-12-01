@@ -3,6 +3,7 @@ import { SheetRecords } from "../core/SheetRecords";
 import { SheetTable } from "../core/SheetTable";
 import { AccessableDataStore } from "../gateway/AccessableDataStore";
 import {
+  type BeforeTableWrite,
   RecordWithRelations,
   WriteAuthorization,
   WriteCommand,
@@ -112,17 +113,22 @@ export class CreateCommand<Z extends z.ZodObject<any>> extends WriteCommand {
     }
   }
 
-  execute(existing: SheetRecords): void {
-    this.prepareInsert(existing)();
+  execute(existing: SheetRecords, beforeTableWrite?: BeforeTableWrite): void {
+    this.prepareInsert(existing)(beforeTableWrite);
   }
 
   // SheetDB holds the affected table locks from the read through the insert.
-  prepareInsert(existing: SheetRecords): () => void {
+  prepareInsert(
+    existing: SheetRecords,
+  ): (beforeTableWrite?: BeforeTableWrite) => void {
     const batches = this.buildInsertBatches(existing);
-    return () => this.insertBatches(batches);
+    return (beforeTableWrite) => this.insertBatches(batches, beforeTableWrite);
   }
 
-  private insertBatches(batches: InsertBatch[]): void {
+  private insertBatches(
+    batches: InsertBatch[],
+    beforeTableWrite?: BeforeTableWrite,
+  ): void {
     for (const batch of batches) {
       this.authorization.ensureInsert(batch.table, batch.records);
     }
@@ -137,6 +143,7 @@ export class CreateCommand<Z extends z.ZodObject<any>> extends WriteCommand {
       );
 
       try {
+        if (batch.records.length > 0) beforeTableWrite?.(batch.table);
         this.gateway.insert(batch.records);
         for (const record of batch.records) {
           const { relations, ...stored } = record;

@@ -69,16 +69,27 @@ export type AfterCommitHook<T extends readonly KeyedTableDefinition[]> = (
   changes: readonly TableChange<T[number]>[],
 ) => void;
 
-function snapshot<V>(value: V): V {
+function snapshot<V>(value: V, sortKeys = true): V {
   if (value instanceof Date) return new Date(value.getTime()) as V;
-  if (Array.isArray(value)) return value.map(snapshot) as V;
-  if (value !== null && typeof value === "object")
+  if (Array.isArray(value))
+    return value.map((item) => snapshot(item, sortKeys)) as V;
+  if (value !== null && typeof value === "object") {
+    const entries = Object.entries(value);
+    if (sortKeys) entries.sort(([left], [right]) => left.localeCompare(right));
     return Object.fromEntries(
-      Object.entries(value)
-        .sort(([left], [right]) => left.localeCompare(right))
-        .map(([key, item]) => [key, snapshot(item)]),
+      entries.map(([key, item]) => [key, snapshot(item, sortKeys)]),
     ) as V;
+  }
   return value;
+}
+
+function copyPreloadRecords(
+  records: RowLevelSecurityRecord[],
+): RowLevelSecurityRecord[] {
+  // Apps Script does not provide structuredClone.
+  return typeof structuredClone === "function"
+    ? structuredClone(records)
+    : snapshot(records, false);
 }
 
 function snapshotsEqual(left: unknown, right: unknown): boolean {
@@ -136,6 +147,7 @@ export class SheetDB<
   private _table: TableByName<T, N>;
   private transactionEnabled = false;
   private writeDepth = 0;
+  private readonly preloaded = new Map<string, RowLevelSecurityRecord[]>();
   private readonly afterCommit?: AfterCommitHook<T>;
   private changes = new Map<
     string,
@@ -278,7 +290,7 @@ export class SheetDB<
       this._table.primaryKey as string,
     );
 
-    command.execute(exsist);
+    command.execute(exsist, this.invalidatePreload);
     this.collectChanges(command);
 
     return command.getDiff();
@@ -328,7 +340,10 @@ export class SheetDB<
       this._table.primaryKey as string,
     );
 
-    const executed = command.execute(executionRecords);
+    const executed = command.execute(
+      executionRecords,
+      this.invalidatePreload,
+    );
     this.collectChanges(command);
     return executed;
   }
@@ -485,7 +500,10 @@ export class SheetDB<
         this._table.primaryKey as string,
       );
 
-      const executedRecords = updateCommand.execute(executionRecords);
+      const executedRecords = updateCommand.execute(
+        executionRecords,
+        this.invalidatePreload,
+      );
       this.collectChanges(updateCommand);
 
       executedRecords.forEach((record, index) => {
@@ -494,7 +512,7 @@ export class SheetDB<
     }
 
     if (createCommand && insert) {
-      insert();
+      insert(this.invalidatePreload);
       this.collectChanges(createCommand);
 
       const executedRecords = createCommand.getDiff() as CurrentRecord<T, N>[];
@@ -545,7 +563,7 @@ export class SheetDB<
 
     const records = new SheetRecords(currentRecords, primaryKey);
 
-    command.execute(records);
+    command.execute(records, this.invalidatePreload);
     this.collectChanges(command);
 
     return true;
@@ -624,31 +642,60 @@ export class SheetDB<
     ) as { [K in Names[number]]: CurrentRecord<T, K>[] };
   }
 
-  private loadForSelect(tableNames: Set<string>): RowLevelSecurityEvaluator {
-    this.collectRowLevelSecurityTableNames(tableNames);
+  /** Fetches and retains raw records for the specified tables on this instance. */
+  public preload(tableNames: readonly T[number]["name"][]): void {
+    const tables = Array.from(new Set(tableNames), (name) =>
+      this.definition(name),
+    );
+    const loaded = this.readTables(tables);
 
-    const tables = Array.from(tableNames).map((tableName) => {
-      const table = this.tables.find(
-        (candidate) => candidate.name === tableName,
-      );
+    for (const table of tables) {
+      const key = `${table.dbId}:${table.name}`;
+      this.preloaded.set(key, copyPreloadRecords(loaded.get(key) ?? []));
+    }
+  }
 
-      if (!table) {
-        throw new Error(`Table '${tableName}' not found.`);
-      }
+  /** Releases every explicitly preloaded table. */
+  public clearPreload(): void {
+    this.preloaded.clear();
+  }
 
-      return table;
-    });
+  private readonly invalidatePreload = (table: SheetTable<string, any>): void => {
+    this.preloaded.delete(`${table.dbId}:${table.name}`);
+  };
 
-    const loaded = this.gateway.readMany(
+  private readTables(tables: readonly SheetTable<string, any>[]) {
+    if (tables.length === 0) return new Map<string, RowLevelSecurityRecord[]>();
+
+    return this.gateway.readMany(
       tables.map((table) => ({
         dbId: table.dbId,
         sheetName: table.name,
       })),
     );
+  }
 
+  private loadForSelect(tableNames: Set<string>): RowLevelSecurityEvaluator {
+    this.collectRowLevelSecurityTableNames(tableNames);
+
+    const tables = Array.from(tableNames, (name) => this.definition(name));
     const recordsByTable = new Map<string, RowLevelSecurityRecord[]>();
+    const missingTables: SheetTable<string, any>[] = [];
 
     for (const table of tables) {
+      // Reads under transaction locks must see storage, as they did before preload.
+      const records = this.transactionEnabled
+        ? undefined
+        : this.preloaded.get(`${table.dbId}:${table.name}`);
+      if (records === undefined) {
+        missingTables.push(table);
+      } else {
+        recordsByTable.set(table.name, copyPreloadRecords(records));
+      }
+    }
+
+    const loaded = this.readTables(missingTables);
+    for (const table of missingTables) {
       recordsByTable.set(
         table.name,
         loaded.get(`${table.dbId}:${table.name}`) ?? [],
@@ -765,7 +812,7 @@ export class SheetDB<
           table.primaryKey as string,
         );
         const command = cache.next();
-        command.execute(records);
+        command.execute(records, this.invalidatePreload);
         this.collectChanges(command);
       }
     });
@@ -783,6 +830,7 @@ export class SheetDB<
     try {
       this.gateway.table(table.name, table.dbId);
 
+      this.invalidatePreload(table);
       this.gateway.rewrite(cache.getExsist());
     } finally {
       release();
@@ -796,6 +844,7 @@ export class SheetDB<
       table.lock(this.cache, this.Utilities, this.LockService);
 
       try {
+        this.invalidatePreload(table);
         this.gateway.setColumns(table.dbId, table.name, columns);
       } finally {
         table.releaseLock();
@@ -820,6 +869,7 @@ export class SheetDB<
         return;
       }
 
+      if (datas.length > 0) this.invalidatePreload(this._table);
       this.gateway.insert(datas);
     } finally {
       this._table.releaseLock();

@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { SheetRecords } from "../core/SheetRecords";
 import { AccessableDataStore, DataStoreTable } from "./AccessableDataStore";
 
@@ -13,7 +14,13 @@ export class SheetGateway implements AccessableDataStore {
   private readonly sheetProperties = new Map<string, SheetProperties>();
   private readonly headers = new Map<string, string[]>();
 
+  private registeredTables: readonly { dbId: string; name: string; schema: z.ZodObject<any> }[] = [];
+
   constructor(private readonly sheets: GoogleAppsScript.Sheets) {}
+
+  public registerTables(tables: readonly { dbId: string; name: string; schema: z.ZodObject<any> }[]): void {
+    this.registeredTables = tables;
+  }
 
   public table(sheetName: string, dbId: string): void {
     this.spreadsheetId = dbId;
@@ -405,11 +412,28 @@ export class SheetGateway implements AccessableDataStore {
       return [];
     }
 
+    const schema = this.registeredTables.find(
+      (table) => this.tableKey(table.dbId, table.name) === key,
+    )?.schema;
+
     return values.slice(1).map((row) => {
       const record: Record<string, any> = {};
 
       headers.forEach((header, index) => {
-        record[header] = row[index] ?? "";
+        const value = row[index] ?? "";
+        let field = schema?.shape[header];
+        while (field instanceof z.ZodNullable || field instanceof z.ZodOptional) {
+          field = field.unwrap();
+        }
+        if (field instanceof z.ZodDate && typeof value === "string" && value !== "") {
+          const date = new Date(value);
+          if (Number.isNaN(date.getTime())) {
+            throw new Error(`Invalid date in '${key}.${header}'`);
+          }
+          record[header] = date;
+        } else {
+          record[header] = value;
+        }
       });
 
       return record;
@@ -556,6 +580,6 @@ export class SheetGateway implements AccessableDataStore {
   }
 
   private toSheetValue(value: unknown): unknown {
-    return value ?? "";
+    return value instanceof Date ? value.toISOString() : value ?? "";
   }
 }

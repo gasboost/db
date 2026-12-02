@@ -177,6 +177,7 @@ export class SheetDB<
     this.tables = config.tables;
     this.afterCommit = config.afterCommit;
     this.gateway = config.gateway;
+    this.gateway.registerTables?.(this.tables);
     this.CacheService = config.cacheService;
     this.Utilities = config.utilities;
     this.LockService = config.lockService;

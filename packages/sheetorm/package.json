@@ -1,6 +1,6 @@
 {
   "name": "@gasboost/sheetorm",
-  "version": "4.1.0",
+  "version": "4.1.1",
   "description": "Type-safe ORM for Google Sheets and Google Apps Script powered by Zod",
   "repository": {
     "type": "git",

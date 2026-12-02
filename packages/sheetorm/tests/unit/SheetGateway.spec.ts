@@ -1219,3 +1219,41 @@ describe("SheetGateway", () => {
     );
   });
 });
+
+describe("SheetDB Date round trip with Sheets API", () => {
+  it("stores dates as scalar values and restores them before range queries", () => {
+    const table = new SheetTable({
+      dbId: "db",
+      name: "events",
+      primaryKey: "id",
+      schema: z.object({ id: z.string(), date: z.date(), label: z.string() }),
+    });
+    const fixture = createSheetsService({
+      db: { sheets: [{ sheetId: 1, title: "events", values: [["id", "date", "label"]] }] },
+    });
+    const db = new SheetDB({
+      tables: [table] as const,
+      gateway: new SheetGateway(fixture.service as any),
+      cacheService: new InMemoryCacheService(),
+      utilities: new NodeUtilities(),
+      lockService: new NodeLockService({ scriptId: "date-roundtrip", userId: "user-1" }),
+    });
+    const first = new Date("2026-11-30T00:00:00.000Z");
+    const second = new Date("2026-12-01T00:00:00.000Z");
+    db.table("events").create([
+      { id: "a", date: first, label: first.toISOString() },
+      { id: "b", date: second, label: second.toISOString() },
+    ]);
+    const rows = fixture.spreadsheets.get("db")!.sheets[0].values;
+    expect(rows[1]).toEqual(["a", first.toISOString(), first.toISOString()]);
+    expect(db.table("events").find()[0]).toEqual({
+      id: "a", date: first, label: first.toISOString(),
+    });
+    expect(db.find(db.query("events").and("date", ">=", [first]).and("date", "<=", [first]))).toEqual([
+      { id: "a", date: first, label: first.toISOString() },
+    ]);
+    db.table("events").upsert([{ id: "a", date: second, label: "updated" }]);
+    expect(rows[1][1]).toBe(second.toISOString());
+    expect(db.find(db.query("events").and("date", "=", [second]))).toHaveLength(2);
+  });
+});

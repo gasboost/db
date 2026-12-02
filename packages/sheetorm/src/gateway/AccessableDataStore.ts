@@ -1,3 +1,4 @@
+import type { ZodObject } from "zod";
 import { SheetRecords } from "../core/SheetRecords";
 
 export type DataStoreTable = {
@@ -6,6 +7,7 @@ export type DataStoreTable = {
 };
 
 export interface AccessableDataStore {
+  registerTables?(tables: readonly { dbId: string; name: string; schema: ZodObject<any> }[]): void;
   table(sheetName: string, dbId: string): void;
 
   read(): Record<string, any>[];

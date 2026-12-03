@@ -688,6 +688,29 @@ describe("SheetGateway", () => {
     ]);
   });
 
+  it("prefers null regardless of nullable and optional wrapper order", () => {
+    fixture.spreadsheets.get("db1")!.sheets[0].values = [
+      ["id", "nullableOuter", "optionalOuter", "nullish"],
+      [1, "", null],
+    ];
+    const gateway = new SheetGateway(fixture.service as any);
+    gateway.table("users", "db1");
+    gateway.registerTables([{
+      dbId: "db1",
+      name: "users",
+      schema: z.object({
+        id: z.number(),
+        nullableOuter: z.string().optional().nullable(),
+        optionalOuter: z.string().nullable().optional(),
+        nullish: z.string().nullish(),
+      }),
+    }]);
+
+    expect(gateway.read()).toStrictEqual([
+      { id: 1, nullableOuter: null, optionalOuter: null, nullish: null },
+    ]);
+  });
+
   it("reads multiple tables in one batchGet per spreadsheet", () => {
     const gateway = new SheetGateway(fixture.service as any);
 
@@ -1217,6 +1240,109 @@ describe("SheetGateway", () => {
     expect(() => gateway.protect()).toThrow(
       "Sheet missing not found in spreadsheet db1",
     );
+  });
+});
+
+describe("SheetGateway empty cells with registered schemas", () => {
+  const schema = z.object({
+    id: z.string(),
+    text: z.string(),
+    nullableText: z.string().nullable(),
+    nullableNumber: z.number().nullable(),
+    nullableBoolean: z.boolean().nullable(),
+    nullableDate: z.date().nullable(),
+    optionalText: z.string().optional(),
+    optionalNumber: z.number().optional(),
+    requiredNumber: z.number(),
+  });
+
+  function createContext(values: any[][]) {
+    const table = new SheetTable({ dbId: "db", name: "items", primaryKey: "id", schema });
+    const fixture = createSheetsService({
+      db: {
+        sheets: [{ sheetId: 1, title: "items", values: [Object.keys(schema.shape), ...values] }],
+      },
+    });
+    const gateway = new SheetGateway(fixture.service as any);
+    const db = new SheetDB({
+      tables: [table] as const,
+      gateway,
+      cacheService: new InMemoryCacheService(),
+      utilities: new NodeUtilities(),
+      lockService: new NodeLockService({ scriptId: "empty-cell-roundtrip", userId: "user-1" }),
+    });
+    gateway.table("items", "db");
+    return { db, fixture, gateway };
+  }
+
+  it("restores interior and trailing empty cells through read, readMany and preload", () => {
+    const date = new Date("2026-12-01T00:00:00.000Z");
+    const { db, fixture, gateway } = createContext([
+      ["interior", "", "", null, "", null, "", undefined, 1],
+      ["trailing"],
+      ["populated", "text", "published", 0, false, date.toISOString(), "draft", 0, 2],
+    ]);
+    const empty = {
+      text: "",
+      nullableText: null,
+      nullableNumber: null,
+      nullableBoolean: null,
+      nullableDate: null,
+      optionalText: undefined,
+      optionalNumber: undefined,
+    };
+    const expected = [
+      { id: "interior", ...empty, requiredNumber: 1 },
+      { id: "trailing", ...empty, requiredNumber: "" },
+      {
+        id: "populated",
+        text: "text",
+        nullableText: "published",
+        nullableNumber: 0,
+        nullableBoolean: false,
+        nullableDate: date,
+        optionalText: "draft",
+        optionalNumber: 0,
+        requiredNumber: 2,
+      },
+    ];
+
+    expect(gateway.read()).toStrictEqual(expected);
+    expect(gateway.readMany([{ dbId: "db", sheetName: "items" }]).get("db:items"))
+      .toStrictEqual(expected);
+
+    fixture.mocks.batchGet.mockClear();
+    db.preload(["items"]);
+    expect(db.table("items").find()).toStrictEqual(expected);
+    expect(fixture.mocks.batchGet).toHaveBeenCalledTimes(1);
+  });
+
+  it("stores null and undefined as empty strings and restores them after create and update", () => {
+    const { db, fixture } = createContext([]);
+    const items = db.table("items");
+    const empty = {
+      id: "empty",
+      text: "",
+      nullableText: null,
+      nullableNumber: null,
+      nullableBoolean: null,
+      nullableDate: null,
+      optionalText: undefined,
+      optionalNumber: undefined,
+      requiredNumber: 1,
+    };
+
+    items.create([
+      empty,
+      { ...empty, id: "updated", nullableText: "published", optionalText: "draft" },
+    ]);
+    const rows = fixture.spreadsheets.get("db")!.sheets[0].values;
+    expect(rows[1]).toStrictEqual(["empty", "", "", "", "", "", "", "", 1]);
+    expect(items.find()[0]).toStrictEqual(empty);
+
+    items.update([{ ...empty, id: "updated" }]);
+    expect(rows[2]).toStrictEqual(["updated", "", "", "", "", "", "", "", 1]);
+    expect(items.find()[1]).toStrictEqual({ ...empty, id: "updated" });
   });
 });
 

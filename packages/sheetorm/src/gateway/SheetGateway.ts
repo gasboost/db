@@ -416,16 +416,30 @@ export class SheetGateway implements AccessableDataStore {
       (table) => this.tableKey(table.dbId, table.name) === key,
     )?.schema;
 
+    const columns = headers.map((header) => {
+      let field = schema?.shape[header];
+      let emptyValue: "" | null | undefined = "";
+
+      while (field instanceof z.ZodNullable || field instanceof z.ZodOptional) {
+        if (field instanceof z.ZodNullable) {
+          emptyValue = null;
+        } else if (emptyValue === "") {
+          emptyValue = undefined;
+        }
+        field = field.unwrap();
+      }
+
+      return { header, emptyValue, isDate: field instanceof z.ZodDate };
+    });
+
     return values.slice(1).map((row) => {
       const record: Record<string, any> = {};
 
-      headers.forEach((header, index) => {
+      columns.forEach(({ header, emptyValue, isDate }, index) => {
         const value = row[index] ?? "";
-        let field = schema?.shape[header];
-        while (field instanceof z.ZodNullable || field instanceof z.ZodOptional) {
-          field = field.unwrap();
-        }
-        if (field instanceof z.ZodDate && typeof value === "string" && value !== "") {
+        if (value === "") {
+          record[header] = emptyValue;
+        } else if (isDate && typeof value === "string") {
           const date = new Date(value);
           if (Number.isNaN(date.getTime())) {
             throw new Error(`Invalid date in '${key}.${header}'`);

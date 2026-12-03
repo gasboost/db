@@ -180,6 +180,19 @@ const db = new SheetDB({
 });
 ```
 
+### 空セルの読み書き
+
+`SheetGateway` は `null` と `undefined` を空文字列として Google Sheets に保存します。
+読み取り時には、空文字列、`null`、行末で省略されたセルを空セルとして扱い、
+登録済みの Zod スキーマに基づいて `.nullable()` の列では `null`、
+`.optional()` の列では `undefined` に復元します。
+両方を指定した列（`.nullish()` を含む）では、指定順に関係なく `null` に復元します。
+どちらも指定していない列やスキーマが登録されていない列では、空セルは `""` になります。
+
+空文字列を保存した場合も同じ空セルになるため、nullable の列では `null`、
+optional のみの列では `undefined` と区別できません。v5 への更新時に空セルを `""` と
+比較している場合は、列のスキーマに応じて `null` または `undefined` と比較してください。
+
 ### v4への移行とロック仕様
 
 v4では `SheetDBConfig.lockService` が必須です。GASでは上記のように

@@ -93,8 +93,6 @@ export class UpdateCommand<Z extends z.ZodObject<any>> extends WriteCommand {
     exsist: SheetRecords,
     beforeTableWrite?: BeforeTableWrite,
   ): z.output<Z>[] {
-    this.gateway.table(this.table.name, this.table.dbId);
-
     const release = this.table.holdLock(
       this.Cache,
       this.Utilities,
@@ -111,6 +109,7 @@ export class UpdateCommand<Z extends z.ZodObject<any>> extends WriteCommand {
       );
 
       const updatedRecords = this.preview(exsist);
+      this.table.validateReferences(updatedRecords, this.gateway);
 
       this.authorization.ensureUpdate(
         this.table,
@@ -118,6 +117,8 @@ export class UpdateCommand<Z extends z.ZodObject<any>> extends WriteCommand {
         updatedRecords,
       );
 
+      // Authorization can select another table while evaluating an RLS predicate.
+      this.gateway.table(this.table.name, this.table.dbId);
       if (updatedRecords.length > 0) beforeTableWrite?.(this.table);
       this.gateway.update(
         updatedRecords,

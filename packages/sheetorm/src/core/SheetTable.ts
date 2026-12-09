@@ -1,5 +1,6 @@
 import type { KeyedTableDefinition } from "@gasboost/table";
 import { z, ZodObject, ZodRawShape } from "zod";
+import type { AccessableDataStore } from "../gateway/AccessableDataStore";
 import { SheetCache } from "../storage/SheetCache";
 import { Relationable } from "./Relationable";
 import { OnDeleteAction, SheetRelation } from "./SheetRelation";
@@ -14,8 +15,10 @@ export type Columns<Z extends ZodObject<any>> = Extract<
 export type SheetTableConfig<
   N extends string,
   Z extends ZodObject<ZodRawShape>,
+  R extends boolean = boolean,
 > = KeyedTableDefinition<N, Z> & {
   dbId: string;
+  readonly?: R;
   autoNumbering?: AutoNumberingMode;
   versionColumn?: Columns<Z>;
 };
@@ -23,6 +26,7 @@ export type SheetTableConfig<
 export class SheetTable<
   N extends string,
   Z extends ZodObject<ZodRawShape>,
+  R extends boolean = boolean,
 > implements Relationable<Z> {
   public readonly dbId: string;
   public readonly name: N;
@@ -30,6 +34,7 @@ export class SheetTable<
   public readonly primaryKey: Columns<Z>;
   public readonly autoNumbering: AutoNumberingMode | undefined;
   public readonly cache: SheetCache;
+  declare public readonly readonly: R;
   private lockToken: string | null = null;
   private lockHeld = false;
   private lockKey: string | null = null;
@@ -37,8 +42,19 @@ export class SheetTable<
   private lockServiceRef: GoogleAppsScript.Lock.LockService | null = null;
   public readonly versionColumn: Columns<Z> | null = null;
   private relations: SheetRelation[] = [];
+  private readonly readonlyReferences: {
+    table: SheetTable<string, ZodObject<any>>;
+    foreignKey: string;
+    referenceColumn: string;
+  }[] = [];
 
-  constructor(config: SheetTableConfig<N, Z>) {
+  constructor(config: SheetTableConfig<N, Z, R>) {
+    Object.defineProperty(this, "readonly", {
+      value: config.readonly ?? false,
+      enumerable: true,
+      writable: false,
+      configurable: false,
+    });
     this.dbId = config.dbId;
     this.name = config.name;
     this.schema = config.schema;
@@ -77,6 +93,10 @@ export class SheetTable<
     }
   }
 
+  assertWritable(): void {
+    if (this.readonly) throw new Error(`Table '${this.name}' is readonly.`);
+  }
+
   setDbId(dbId: string) {
     (this as any).dbId = dbId;
   }
@@ -85,8 +105,10 @@ export class SheetTable<
     foreignKey: K,
     referenceTable: SheetTable<any, L>,
     referenceColumn: Columns<L>,
-    onDelete: OnDeleteAction,
+    onDelete: R extends true ? "restrict" : OnDeleteAction,
   ): this {
+    if (onDelete !== "restrict") this.assertWritable();
+
     referenceTable.addRelation(
       new SheetRelation(
         referenceColumn as string,
@@ -95,7 +117,40 @@ export class SheetTable<
         onDelete,
       ),
     );
+    if (referenceTable.readonly) {
+      this.readonlyReferences.push({
+        table: referenceTable,
+        foreignKey: foreignKey as string,
+        referenceColumn,
+      });
+    }
     return this;
+  }
+
+  validateReferences(
+    records: readonly Record<string, unknown>[],
+    gateway: AccessableDataStore,
+  ): void {
+    for (const { table, foreignKey, referenceColumn } of this.readonlyReferences) {
+      const values = records
+        .map((record) => record[foreignKey])
+        .filter((value) => value !== null && value !== undefined);
+      if (values.length === 0) continue;
+
+      const targets = gateway.readMany([
+        { dbId: table.dbId, sheetName: table.name },
+      ]);
+      const keys = new Set(
+        targets.get(`${table.dbId}:${table.name}`)?.map((record) => record[referenceColumn]),
+      );
+      for (const value of values) {
+        if (!keys.has(value)) {
+          throw new Error(
+            `Foreign key constraint violation: ${this.name}.${foreignKey}=${String(value)} references ${table.name}.${referenceColumn}.`,
+          );
+        }
+      }
+    }
   }
 
   private addRelation(relation: SheetRelation) {
@@ -123,10 +178,11 @@ export class SheetTable<
   }
 
   lock(
-    cache: GoogleAppsScript.Cache.Cache,
+    cache: [R] extends [true] ? never : GoogleAppsScript.Cache.Cache,
     utilities: GoogleAppsScript.Utilities.Utilities,
     lockService: GoogleAppsScript.Lock.LockService,
   ): void {
+    this.assertWritable();
     const lockKey = `${this.dbId}:${this.name}`;
     const waitTimeoutMs = 300000;
     const pollIntervalMs = 200;
@@ -175,10 +231,11 @@ export class SheetTable<
 
   /** Borrow an existing lock; only the acquiring scope may release it. */
   holdLock(
-    cache: GoogleAppsScript.Cache.Cache,
+    cache: [R] extends [true] ? never : GoogleAppsScript.Cache.Cache,
     utilities: GoogleAppsScript.Utilities.Utilities,
     lockService: GoogleAppsScript.Lock.LockService,
   ): () => void {
+    this.assertWritable();
     const previousToken = this.lockToken;
     this.lock(cache, utilities, lockService);
     const token = this.lockToken;

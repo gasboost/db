@@ -29,7 +29,14 @@ function setup() {
       title: z.string(),
     }),
   }).reference("employeeId", employees, "id", "cascade");
-  const tables = [employees, tasks] as const;
+  const departments = new SheetTable({
+    dbId: "directory",
+    name: "departments",
+    primaryKey: "id",
+    schema: z.object({ id: z.string() }),
+    readonly: true,
+  });
+  const tables = [employees, tasks, departments] as const;
   const cacheService = new InMemoryCacheService();
   const cache = cacheService.getScriptCache();
   vi.spyOn(cacheService, "getScriptCache").mockReturnValue(cache);
@@ -74,6 +81,7 @@ function setup() {
               ["t1", "e1", "unchanged"],
             ],
           ],
+          ["directory:departments", [["id"], ["d1"]]],
         ]),
       ),
     ),
@@ -86,8 +94,10 @@ describe("SheetDB afterCommit → RTDB table version notifications", () => {
     "notifies only the changed parent table (transaction=%s)",
     (transaction) => {
       const { db, afterCommit, patch, next, cache } = setup();
-      const update = () =>
-        db.table("employees").update([{ id: "e1", ownerId: "bob" }]);
+      const update = () => {
+        expect(db.table("departments").find()).toEqual([{ id: "d1" }]);
+        return db.table("employees").update([{ id: "e1", ownerId: "bob" }]);
+      };
       if (transaction) db.transaction(update);
       else update();
       expect(afterCommit).toHaveBeenCalledExactlyOnceWith([

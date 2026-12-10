@@ -1,4 +1,3 @@
-import { Relationable } from "../core/Relationable";
 import { SheetRecords } from "../core/SheetRecords";
 import { SheetTable } from "../core/SheetTable";
 import { AccessableDataStore } from "../gateway/AccessableDataStore";
@@ -20,10 +19,10 @@ export class DeleteCommand extends WriteCommand {
   }
 
   execute(_exsist: SheetRecords, beforeTableWrite?: BeforeTableWrite): void {
-    const affectedTables = new Map<string, Relationable<any>>();
+    const affectedTables = new Map<string, SheetTable<any, any>>();
 
     const collectTables = (
-      table: Relationable<any>,
+      table: SheetTable<any, any>,
       visited: Set<string>,
     ): void => {
       const tableKey = `${table.dbId}:${table.name}`;
@@ -35,8 +34,11 @@ export class DeleteCommand extends WriteCommand {
       visited.add(tableKey);
       affectedTables.set(tableKey, table);
 
+      if (table.readonly) return;
       for (const relation of table.getChildren()) {
-        collectTables(relation.childTable, visited);
+        const child = relation.childTable as SheetTable<any, any>;
+        if (relation.onDelete !== "restrict") child.assertWritable();
+        collectTables(child, visited);
       }
     };
 
@@ -53,11 +55,12 @@ export class DeleteCommand extends WriteCommand {
     );
 
     const releases: (() => void)[] = [];
+    const writableTables = orderedTables.filter((table) => !table.readonly);
 
     try {
-      for (const table of orderedTables)
+      for (const table of writableTables)
         releases.push(
-          (table as SheetTable<any, any>).holdLock(
+          table.holdLock(
             this.Cache,
             this.Utilities,
             this.LockService,
@@ -85,6 +88,11 @@ export class DeleteCommand extends WriteCommand {
 
         const records = loaded.get(tableKey) ?? [];
 
+        if (table.readonly) {
+          currentRecords.set(tableKey, records);
+          continue;
+        }
+
         originalRecords.set(tableKey, records);
 
         currentRecords.set(
@@ -94,17 +102,15 @@ export class DeleteCommand extends WriteCommand {
           })),
         );
 
-        const sheetTable = table as SheetTable<any, any>;
-
         const located = new SheetRecords(
           records,
-          sheetTable.primaryKey as string,
+          table.primaryKey as string,
         );
 
         locatedRecords.set(tableKey, located);
 
-        if (this.transactionEnabled && !sheetTable.cache.hasExsist()) {
-          sheetTable.cache.setExsist(records);
+        if (this.transactionEnabled && !table.cache.hasExsist()) {
+          table.cache.setExsist(records);
         }
       }
 
@@ -117,7 +123,7 @@ export class DeleteCommand extends WriteCommand {
       );
 
       const deleteRecords = (
-        table: Relationable<any>,
+        table: SheetTable<any, any>,
         targets: Record<string, any>[],
         visitedTargets: Set<string>,
       ): void => {
@@ -152,7 +158,7 @@ export class DeleteCommand extends WriteCommand {
             continue;
           }
 
-          const childTable = relation.childTable;
+          const childTable = relation.childTable as SheetTable<any, any>;
 
           const childTableKey = `${childTable.dbId}:${childTable.name}`;
 
@@ -174,7 +180,7 @@ export class DeleteCommand extends WriteCommand {
 
           if (relation.onDelete === "cascade") {
             this.authorization.ensureDelete(
-              childTable as SheetTable<any, any>,
+              childTable,
               relatedChildren,
             );
 
@@ -188,9 +194,10 @@ export class DeleteCommand extends WriteCommand {
               ...record,
               [relation.childKey]: null,
             }));
+            childTable.validateReferences(nextRelatedChildren, this.gateway);
 
             this.authorization.ensureUpdate(
-              childTable as SheetTable<any, any>,
+              childTable,
               relatedChildren,
               nextRelatedChildren,
             );
@@ -250,10 +257,8 @@ export class DeleteCommand extends WriteCommand {
 
       deleteRecords(this.table, targetRecords, new Set());
 
-      for (const table of orderedTables) {
+      for (const table of writableTables) {
         const tableKey = `${table.dbId}:${table.name}`;
-
-        const sheetTable = table as SheetTable<any, any>;
 
         const located = locatedRecords.get(tableKey)!;
 
@@ -263,36 +268,36 @@ export class DeleteCommand extends WriteCommand {
 
         if (changes !== undefined && changes.size > 0) {
           const survivingUpdates = Array.from(changes.values()).filter(
-            (record) => !deleted.has(record[sheetTable.primaryKey as string]),
+            (record) => !deleted.has(record[table.primaryKey as string]),
           );
 
           if (survivingUpdates.length > 0) {
             this.gateway.table(table.name, table.dbId);
 
-            beforeTableWrite?.(sheetTable);
+            beforeTableWrite?.(table);
             this.gateway.update(
               survivingUpdates,
               located,
-              sheetTable.primaryKey as string,
+              table.primaryKey as string,
             );
           }
         }
 
         for (const before of originalRecords.get(tableKey) ?? []) {
-          const id = before[sheetTable.primaryKey as string];
-          if (deleted.has(id)) this.changed(sheetTable, before, null);
+          const id = before[table.primaryKey as string];
+          if (deleted.has(id)) this.changed(table, before, null);
           else if (changes?.has(id))
-            this.changed(sheetTable, before, changes.get(id)!);
+            this.changed(table, before, changes.get(id)!);
         }
 
         if (deleted.size > 0) {
           this.gateway.table(table.name, table.dbId);
 
-          beforeTableWrite?.(sheetTable);
+          beforeTableWrite?.(table);
           this.gateway.delete(
             Array.from(deleted),
             located,
-            sheetTable.primaryKey as string,
+            table.primaryKey as string,
           );
         }
       }

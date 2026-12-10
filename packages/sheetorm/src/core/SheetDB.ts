@@ -62,8 +62,18 @@ export type CurrentRecord<
 > = z.infer<CurrentSchema<T, N>>;
 
 type CreateRelations<T extends readonly Relationable<any>[]> = Partial<{
-  [K in T[number]["name"]]: CreateParams<T, TableByName<T, K>["schema"]>[];
+  [K in T[number]["name"]]: WriteInput<
+    T,
+    K,
+    CreateParams<T, TableByName<T, K>["schema"]>[]
+  >;
 }>;
+
+type WritableTableName<T extends readonly Relationable<any>[]> =
+  Exclude<T[number], { readonly: true }>["name"];
+
+type WriteInput<T extends readonly Relationable<any>[], N, Input> =
+  [N] extends [WritableTableName<T>] ? Input : never;
 
 export type AfterCommitHook<T extends readonly KeyedTableDefinition[]> = (
   changes: readonly TableChange<T[number]>[],
@@ -238,7 +248,7 @@ export class SheetDB<
 
     this._table = table as unknown as TableByName<T, N>;
 
-    this.gateway.table(this._table.name, this._table.dbId);
+    if (!table.readonly) this.gateway.table(table.name, table.dbId);
 
     return this as any;
   }
@@ -256,8 +266,9 @@ export class SheetDB<
   }
 
   public create(
-    params: CreateParams<T, CurrentSchema<T, N>>[],
+    params: WriteInput<T, N, CreateParams<T, CurrentSchema<T, N>>[]>,
   ): CurrentRecord<T, N>[] {
+    CreateCommand.assertWritableTargets(this._table, params);
     return this.runWrite([this._table], () => this.executeCreate(params));
   }
 
@@ -297,7 +308,10 @@ export class SheetDB<
     return command.getDiff();
   }
 
-  public update(records: CurrentRecord<T, N>[]): CurrentRecord<T, N>[] {
+  public update(
+    records: WriteInput<T, N, CurrentRecord<T, N>[]>,
+  ): CurrentRecord<T, N>[] {
+    this._table.assertWritable();
     return this.runWrite([this._table], () => this.executeUpdate(records));
   }
 
@@ -349,7 +363,10 @@ export class SheetDB<
     return executed;
   }
 
-  public upsert(records: CurrentRecord<T, N>[]): CurrentRecord<T, N>[] {
+  public upsert(
+    records: WriteInput<T, N, CurrentRecord<T, N>[]>,
+  ): CurrentRecord<T, N>[] {
+    CreateCommand.assertWritableTargets(this._table, records);
     return this.runWrite([this._table], () => this.executeUpsert(records));
   }
 
@@ -526,7 +543,8 @@ export class SheetDB<
     return resultRecords;
   }
 
-  public delete(primaryKeyValues: any[]): boolean {
+  public delete(primaryKeyValues: WriteInput<T, N, any[]>): boolean {
+    this._table.assertWritable();
     return this.runWrite([this._table], () =>
       this.executeDelete(primaryKeyValues),
     );
@@ -737,9 +755,11 @@ export class SheetDB<
     roots: readonly SheetTable<string, any>[],
   ): SheetTable<string, any>[] {
     const tables = new Set<SheetTable<string, any>>();
+    const visited = new Set<SheetTable<string, any>>();
     const visit = (table: SheetTable<string, any>) => {
-      if (tables.has(table)) return;
-      tables.add(table);
+      if (visited.has(table)) return;
+      visited.add(table);
+      if (!table.readonly) tables.add(table);
       for (const relation of table.getChildren())
         visit(relation.childTable as SheetTable<string, any>);
     };
@@ -787,10 +807,12 @@ export class SheetDB<
           table.cache.setExsist(snapshot(this.gateway.read()));
         }
         const result = fn();
-        for (const table of this.tables) this.commit(table);
+        for (const table of this.tables) {
+          if (!table.readonly) this.commitTable(table);
+        }
         return result;
       } catch (error) {
-        for (const table of tables) this.rollback(table as T[number]);
+        for (const table of tables) this.rollbackTable(table);
         throw error;
       } finally {
         tables.forEach((table) => table.cache.clear());
@@ -799,7 +821,12 @@ export class SheetDB<
     });
   }
 
-  public commit(table: T[number]): void {
+  public commit(table: Exclude<T[number], { readonly: true }>): void {
+    this.commitTable(table);
+  }
+
+  private commitTable(table: SheetTable<string, any>): void {
+    table.assertWritable();
     this.runWrite([table], () => {
       this.gateway.table(table.name, table.dbId);
       const cache = table.cache;
@@ -819,7 +846,12 @@ export class SheetDB<
     });
   }
 
-  public rollback(table: T[number]): void {
+  public rollback(table: Exclude<T[number], { readonly: true }>): void {
+    this.rollbackTable(table);
+  }
+
+  private rollbackTable(table: SheetTable<string, any>): void {
+    table.assertWritable();
     const cache = table.cache;
 
     if (!cache.hasExsist()) {
@@ -840,6 +872,7 @@ export class SheetDB<
 
   public migrate(): void {
     for (const table of this.tables) {
+      if (table.readonly) continue;
       const columns = table.schema.keyof().options;
 
       table.lock(this.cache, this.Utilities, this.LockService);
@@ -853,15 +886,15 @@ export class SheetDB<
     }
   }
 
-  public seed<U extends T[number]["name"]>(
+  public seed<U extends WritableTableName<T>>(
     tableName: U,
-    datas: z.infer<TableByName<T, U>["schema"]>[],
+    datas: z.infer<TableByName<T, NoInfer<U>>["schema"]>[],
   ): void {
+    const table = this.definition(tableName);
+    table.assertWritable();
     this.table(tableName);
 
-    this.gateway.table(this._table.name, this._table.dbId);
-
-    this._table.lock(this.cache, this.Utilities, this.LockService);
+    table.lock(this.cache, this.Utilities, this.LockService);
 
     try {
       if (this.gateway.count() > 0) {
@@ -870,15 +903,18 @@ export class SheetDB<
         return;
       }
 
-      if (datas.length > 0) this.invalidatePreload(this._table);
+      table.validateReferences(datas, this.gateway);
+      this.gateway.table(table.name, table.dbId);
+      if (datas.length > 0) this.invalidatePreload(table);
       this.gateway.insert(datas);
     } finally {
-      this._table.releaseLock();
+      table.releaseLock();
     }
   }
 
   public protect(): void {
     for (const table of this.tables) {
+      if (table.readonly) continue;
       this.gateway.table(table.name, table.dbId);
 
       this.gateway.protect();

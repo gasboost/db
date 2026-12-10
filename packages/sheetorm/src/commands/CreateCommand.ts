@@ -26,6 +26,29 @@ export class CreateCommand<Z extends z.ZodObject<any>> extends WriteCommand {
   private diff: z.output<Z>[] = [];
   private relationParams: RelationPayload[] = [];
 
+  static assertWritableTargets(
+    table: SheetTable<any, any>,
+    records: Record<string, any>[],
+    visited = new Set<Record<string, any>[]>(),
+  ): void {
+    table.assertWritable();
+    if (visited.has(records)) return;
+    visited.add(records);
+
+    let relationTree: ReturnType<SheetTable<any, any>["getRelationTree"]> | undefined;
+    for (const record of records) {
+      const payload: RelationPayload = record.relations ?? {};
+      for (const [name, children] of Object.entries(payload)) {
+        relationTree ??= table.getRelationTree();
+        const relation = relationTree.find((edge) => edge.childTable.name === name);
+        if (relation && children) {
+          this.assertWritableTargets(relation.childTable as SheetTable<any, any>, children, visited);
+        }
+      }
+    }
+    visited.delete(records);
+  }
+
   constructor(
     gateway: AccessableDataStore,
     table: SheetTable<string, Z>,
@@ -36,6 +59,7 @@ export class CreateCommand<Z extends z.ZodObject<any>> extends WriteCommand {
     authorization: WriteAuthorization,
   ) {
     super(gateway, table, CacheService, Utilities, LockService, authorization);
+    CreateCommand.assertWritableTargets(table, params);
 
     const normalized = params.map((param) => {
       const relations = param.relations || {};
@@ -130,6 +154,7 @@ export class CreateCommand<Z extends z.ZodObject<any>> extends WriteCommand {
     beforeTableWrite?: BeforeTableWrite,
   ): void {
     for (const batch of batches) {
+      batch.table.assertWritable();
       this.authorization.ensureInsert(batch.table, batch.records);
     }
 
@@ -162,6 +187,7 @@ export class CreateCommand<Z extends z.ZodObject<any>> extends WriteCommand {
     ]);
 
     this.validateRecords(this.table, this.diff, existing);
+    this.table.validateReferences(this.diff, this.gateway);
 
     batches.push({
       table: this.table,
@@ -203,6 +229,7 @@ export class CreateCommand<Z extends z.ZodObject<any>> extends WriteCommand {
         const childParams = this.prepareChildParams(childTable, child.params);
 
         this.validateRecords(childTable, childParams, childRecords);
+        childTable.validateReferences(childParams, this.gateway);
 
         batches.push({
           table: childTable,
@@ -278,6 +305,7 @@ export class CreateCommand<Z extends z.ZodObject<any>> extends WriteCommand {
         }
 
         const childTable = relation.childTable as SheetTable<any, any>;
+        childTable.assertWritable();
 
         const batchKey = `${childTable.dbId}:${childTable.name}`;
 
@@ -457,6 +485,7 @@ export class CreateCommand<Z extends z.ZodObject<any>> extends WriteCommand {
         }
 
         const childTable = relation.childTable as SheetTable<any, any>;
+        childTable.assertWritable();
 
         const resultRecord = record as RecordWithRelations<z.output<Z>>;
 

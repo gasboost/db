@@ -63,6 +63,7 @@ export abstract class WriteCommand {
     protected LockService: GoogleAppsScript.Lock.LockService,
     protected authorization: WriteAuthorization,
   ) {
+    table.assertWritable();
     this.Cache = CacheService.getScriptCache();
   }
 

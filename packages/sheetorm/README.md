@@ -409,8 +409,48 @@ new SheetTable({
   primaryKey,
   autoNumbering?,
   versionColumn?,
+  readonly?,
 });
 ```
+
+### 他サービスの Spreadsheet を読み取る
+
+`readonly: true` はテーブル生成時に指定します。省略時は `false` です。
+たとえば社員サービスが所有する Spreadsheet を、勤怠サービスから読み取れます。
+
+```ts
+const employees = new SheetTable({
+  dbId: EMPLOYEE_DB_ID,
+  name: "employees",
+  primaryKey: "id",
+  schema: z.object({ id: z.string(), name: z.string() }),
+  readonly: true,
+});
+const attendance = new SheetTable({
+  dbId: ATTENDANCE_DB_ID,
+  name: "attendance",
+  primaryKey: "id",
+  schema: z.object({ id: z.string(), employeeId: z.string() }),
+}).reference("employeeId", employees, "id", "restrict");
+
+const db = new SheetDB({
+  tables: [attendance, employees] as const,
+  gateway: new SheetGateway(Sheets!),
+  cacheService: CacheService,
+  utilities: Utilities,
+  lockService: LockService,
+});
+db.preload(["employees"]);
+const rows = db.find(db.query("attendance").join("employeeId", "employees", "id"));
+```
+
+`find`、`preload`、JOIN は、異なる `dbId` 間でも利用できます。書き込み系の操作は型と実行時の両方で拒否され、`transaction()`、`migrate()`、`protect()` は readonly テーブルへの書き込み処理を除外します。トランザクション内でも読み取りは可能です。readonly 側への書き込みに備えたロック取得やバックアップは行いません。
+
+`reference()` では、書き込み時に readonly の参照先に値が存在するかを確認します。readonly テーブルが子になる場合の削除アクションは `restrict` のみです。参照先のサービスによる削除や同時更新に対する参照整合性、キャッシュの同期、変更通知の連携はサービス側で扱ってください。`afterCommit` はそのサービスが書き込んだ変更を通知します。readonly テーブルの読み取り結果も既存のレプリケーションに利用できます。
+
+各 Spreadsheet への書き込みは所有サービスの単一 GAS プロジェクトに限定し、Google の共有権限でも制御してください。`readonly` は SheetORM の設定です。
+
+`gasboost/dev` の `gasboost migrate generate` での自動除外は [gasboost/dev#84](https://github.com/gasboost/dev/issues/84) で対応します。それまでは migration 用にエクスポートする `tables` を所有テーブルに絞ってください。`apply` は保存済みの migration ファイルを使うため、適用前に対象の操作を確認してください。
 
 ---
 
